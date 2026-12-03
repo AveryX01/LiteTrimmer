@@ -82,4 +82,4 @@ Non-obvious decisions worth knowing before changing things:
 
 ## License
 
-Free to use, modify and fork for any non-commercial purpose; it may not be used in paid products. See [LICENSE](LICENSE).
+Copyright (c) 2026 AveryX01. Licensed under the [GNU GPL v3.0](LICENSE) or later: use, modify, fork and even sell it, as long as anything you distribute that's based on it stays GPL with its source available.

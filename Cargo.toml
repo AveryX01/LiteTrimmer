@@ -3,7 +3,7 @@ name = "lite_trimmer"
 version = "0.1.0"
 edition = "2024"
 description = "A simple Rust based GUI for ffmpeg"
-license-file = "LICENSE"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 cpal = "0.18.2"
