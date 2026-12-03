@@ -1,0 +1,441 @@
+//! Everything that talks to ffmpeg: finding it, probing a video,
+//! grabbing preview frames and running the actual export.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// A `Command` that never flashes a console window on Windows.
+pub fn command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+// ---------------------------------------------------------------- locating
+
+/// True if `exe` runs and answers `-version`.
+pub fn is_valid(exe: &Path) -> bool {
+    command(exe)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Remember a user-chosen ffmpeg for next launch.
+pub fn save_path(exe: &Path) {
+    crate::config::save("ffmpeg_path", &exe.to_string_lossy());
+}
+
+/// Look for ffmpeg: saved choice, next to our exe, PATH, then common install spots.
+/// Never downloads anything.
+pub fn detect() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(saved) = crate::config::load("ffmpeg_path") {
+        candidates.push(PathBuf::from(saved));
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        candidates.push(dir.join(exe_name));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|d| d.join(exe_name)));
+    }
+    if cfg!(windows) {
+        let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        if let Some(local) = env("LOCALAPPDATA") {
+            candidates.push(local.join(r"Microsoft\WinGet\Links\ffmpeg.exe"));
+        }
+        if let Some(home) = env("USERPROFILE") {
+            candidates.push(home.join(r"scoop\shims\ffmpeg.exe"));
+        }
+        candidates.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"));
+        candidates.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+        candidates.push(PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"));
+    }
+
+    candidates.into_iter().find(|p| p.is_file() && is_valid(p))
+}
+
+// ---------------------------------------------------------------- probing
+
+#[derive(Clone, Debug, Default)]
+pub struct VideoInfo {
+    pub path: PathBuf,
+    pub duration: f64,
+    /// Display size (rotation already applied).
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub file_size: u64,
+    pub video_kbps: Option<f64>,
+    pub audio_kbps: Option<f64>,
+    pub has_audio: bool,
+    pub video_codec: String,
+}
+
+/// Probe a file by parsing `ffmpeg -i` output (works without ffprobe).
+pub fn probe(exe: &Path, file: &Path) -> Result<VideoInfo, String> {
+    let out = command(exe)
+        .args(["-hide_banner", "-i"])
+        .arg(file)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Couldn't run ffmpeg: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stderr);
+
+    let mut info = VideoInfo {
+        path: file.to_path_buf(),
+        file_size: std::fs::metadata(file).map(|m| m.len()).unwrap_or(0),
+        ..Default::default()
+    };
+    let mut rotation = 0.0f64;
+    let mut found_video = false;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Duration:") {
+            let stamp = rest.split(',').next().unwrap_or("").trim();
+            info.duration = parse_time(stamp).unwrap_or(0.0);
+        } else if line.starts_with("Stream #") && line.contains("Video:") && !found_video {
+            // Skip cover art / thumbnails embedded as video streams.
+            if line.contains("(attached pic)") {
+                continue;
+            }
+            found_video = true;
+            let after = &line[line.find("Video:").unwrap() + 6..];
+            info.video_codec = after.split([',', ' ']).find(|s| !s.is_empty()).unwrap_or("").to_string();
+            for tok in after.split([',', ' ', '[', ']']) {
+                if let Some((w, h)) = tok.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                        if w > 0 && h > 0 && info.width == 0 {
+                            info.width = w;
+                            info.height = h;
+                        }
+                    }
+                }
+            }
+            info.fps = number_before(after, " fps").or_else(|| number_before(after, " tbr")).unwrap_or(30.0);
+            info.video_kbps = number_before(after, " kb/s");
+        } else if line.starts_with("Stream #") && line.contains("Audio:") && !info.has_audio {
+            info.has_audio = true;
+            info.audio_kbps = number_before(line, " kb/s");
+        } else if let Some(i) = line.find("rotation of ") {
+            if found_video && rotation == 0.0 {
+                rotation = number_before(&line[i + 12..], " degrees").unwrap_or(0.0);
+            }
+        }
+    }
+
+    if !found_video || info.width == 0 {
+        let last = text.lines().last().unwrap_or("").trim().to_string();
+        return Err(if last.is_empty() { "No video stream found.".into() } else { last });
+    }
+    if info.duration <= 0.0 {
+        return Err("Couldn't read the video's duration.".into());
+    }
+    // ffmpeg auto-rotates when decoding, so swap the reported size for portrait phone clips.
+    if (rotation.abs() - 90.0).abs() < 1.0 || (rotation.abs() - 270.0).abs() < 1.0 {
+        std::mem::swap(&mut info.width, &mut info.height);
+    }
+    Ok(info)
+}
+
+/// The number written directly before `suffix`, e.g. `"29.97"` in `"29.97 fps"`.
+fn number_before(text: &str, suffix: &str) -> Option<f64> {
+    let end = text.find(suffix)?;
+    let start = text[..end].rfind([' ', ',']).map_or(0, |i| i + 1);
+    text[start..end].trim().parse().ok()
+}
+
+// ---------------------------------------------------------------- time strings
+
+/// Accepts `83`, `83.5`, `1:23.5`, `01:01:23.500`.
+pub fn parse_time(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    for part in &parts {
+        let v: f64 = part.trim().parse().ok()?;
+        if v < 0.0 {
+            return None;
+        }
+        total = total * 60.0 + v;
+    }
+    Some(total)
+}
+
+pub fn format_time(t: f64) -> String {
+    let ms_total = (t.max(0.0) * 1000.0).round() as u64;
+    let (h, rem) = (ms_total / 3_600_000, ms_total % 3_600_000);
+    let (m, rem) = (rem / 60_000, rem % 60_000);
+    let (s, ms) = (rem / 1000, rem % 1000);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}.{ms:03}")
+    } else {
+        format!("{m}:{s:02}.{ms:03}")
+    }
+}
+
+// ---------------------------------------------------------------- preview frames
+
+/// Decode one RGBA frame at `time`, scaled to exactly `w`x`h`.
+pub fn grab_frame(exe: &Path, file: &Path, time: f64, w: u32, h: u32) -> Option<Vec<u8>> {
+    let out = command(exe)
+        .args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{time:.3}"), "-i"])
+        .arg(file)
+        .args([
+            "-frames:v", "1",
+            "-an", "-sn",
+            "-vf", &format!("scale={w}:{h}:flags=bilinear"),
+            "-f", "rawvideo",
+            "-pix_fmt", "rgba",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let want = (w * h * 4) as usize;
+    (out.stdout.len() >= want).then(|| out.stdout[..want].to_vec())
+}
+
+// ---------------------------------------------------------------- export
+
+#[derive(Clone, Debug)]
+pub struct ExportSettings {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub start: f64,
+    pub end: f64,
+    /// Target size of the short side (720 = "720p"), `None` = keep source size.
+    pub short_side: Option<u32>,
+    /// Source is taller than wide, so the short side is the width.
+    pub portrait: bool,
+    /// Target video bitrate in kbps, `None` = quality-based (CRF).
+    pub video_kbps: Option<u32>,
+    /// Re-encode even with no scale/bitrate, for frame-accurate cuts.
+    pub force_reencode: bool,
+    pub has_audio: bool,
+}
+
+pub const AUDIO_KBPS: u32 = 128;
+
+impl ExportSettings {
+    pub fn reencodes(&self) -> bool {
+        self.force_reencode || self.short_side.is_some() || self.video_kbps.is_some()
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        let mut a: Vec<String> = Vec::new();
+        let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+        push(&["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]);
+        push(&["-ss", &format!("{:.3}", self.start), "-i"]);
+        a.push(self.input.to_string_lossy().into_owned());
+        let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+        push(&["-t", &format!("{:.3}", self.end - self.start)]);
+
+        if !self.reencodes() {
+            push(&["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero"]);
+        } else {
+            push(&["-map", "0:v:0", "-map", "0:a:0?"]);
+            if let Some(n) = self.short_side {
+                let filter = if self.portrait { format!("scale={n}:-2") } else { format!("scale=-2:{n}") };
+                push(&["-vf", &filter]);
+            }
+            push(&["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"]);
+            match self.video_kbps {
+                Some(k) => push(&[
+                    "-b:v", &format!("{k}k"),
+                    "-maxrate", &format!("{}k", k * 3 / 2),
+                    "-bufsize", &format!("{}k", k * 2),
+                ]),
+                None => push(&["-crf", "20"]),
+            }
+            if self.has_audio {
+                push(&["-c:a", "aac", "-b:a", &format!("{AUDIO_KBPS}k")]);
+            }
+        }
+        let ext = self.output.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+            push(&["-movflags", "+faststart"]);
+        }
+        a.push(self.output.to_string_lossy().into_owned());
+        a
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum ExportState {
+    #[default]
+    Idle,
+    Running { progress: f32 },
+    Done { output: PathBuf },
+    Failed(String),
+    Cancelled,
+}
+
+/// Run the export on a background thread, reporting progress into `state`.
+pub fn spawn_export(
+    exe: PathBuf,
+    settings: ExportSettings,
+    state: Arc<Mutex<ExportState>>,
+    cancel: Arc<AtomicBool>,
+    repaint: impl Fn() + Send + 'static,
+) {
+    *state.lock().unwrap() = ExportState::Running { progress: 0.0 };
+    std::thread::spawn(move || {
+        let result = run_export(&exe, &settings, &state, &cancel, &repaint);
+        let final_state = match result {
+            Ok(()) if cancel.load(Ordering::Relaxed) => {
+                let _ = std::fs::remove_file(&settings.output);
+                ExportState::Cancelled
+            }
+            Ok(()) => ExportState::Done { output: settings.output.clone() },
+            Err(e) => ExportState::Failed(e),
+        };
+        *state.lock().unwrap() = final_state;
+        repaint();
+    });
+}
+
+fn run_export(
+    exe: &Path,
+    s: &ExportSettings,
+    state: &Mutex<ExportState>,
+    cancel: &AtomicBool,
+    repaint: &dyn Fn(),
+) -> Result<(), String> {
+    let mut child = command(exe)
+        .args(s.args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Couldn't start ffmpeg: {e}"))?;
+
+    // Drain stderr on its own thread so ffmpeg never blocks on a full pipe.
+    let mut stderr = child.stderr.take().unwrap();
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+
+    let total = (s.end - s.start).max(0.001);
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            break;
+        }
+        let Ok(line) = line else { break };
+        // out_time_us is microseconds (out_time_ms is too, confusingly).
+        if let Some(v) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms=")) {
+            if let Ok(us) = v.trim().parse::<f64>() {
+                let p = (us / 1_000_000.0 / total).clamp(0.0, 1.0) as f32;
+                *state.lock().unwrap() = ExportState::Running { progress: p };
+                repaint();
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let err_text = err_reader.join().unwrap_or_default();
+    if cancel.load(Ordering::Relaxed) || status.success() {
+        Ok(())
+    } else {
+        let msg = err_text.trim();
+        Err(if msg.is_empty() { format!("ffmpeg exited with {status}") } else { msg.to_string() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_strings() {
+        assert_eq!(parse_time("83"), Some(83.0));
+        assert_eq!(parse_time("1:23.5"), Some(83.5));
+        assert_eq!(parse_time("01:01:23.500"), Some(3683.5));
+        assert_eq!(parse_time("abc"), None);
+        assert_eq!(format_time(83.5), "1:23.500");
+        assert_eq!(format_time(3683.5), "1:01:23.500");
+    }
+
+    /// End-to-end against the real ffmpeg: generate, probe, grab, export.
+    #[test]
+    fn real_ffmpeg_roundtrip() {
+        let Some(exe) = detect() else {
+            eprintln!("ffmpeg not found, skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join("litetrimmer_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let ok = command(&exe)
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=10",
+                   "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+                   "-c:v", "libx264", "-g", "60", "-c:a", "aac", "-shortest"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+
+        let info = probe(&exe, &src).unwrap();
+        assert_eq!((info.width, info.height), (1280, 720));
+        assert!((info.duration - 10.0).abs() < 0.2, "{info:?}");
+        assert!(info.has_audio && (info.fps - 30.0).abs() < 0.1);
+
+        let frame = grab_frame(&exe, &src, 5.0, 640, 360).unwrap();
+        assert_eq!(frame.len(), 640 * 360 * 4);
+
+        let run = |s: ExportSettings| {
+            let state = Arc::new(Mutex::new(ExportState::Idle));
+            let cancel = Arc::new(AtomicBool::new(false));
+            spawn_export(exe.clone(), s, state.clone(), cancel, || {});
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let st = state.lock().unwrap().clone();
+                if !matches!(st, ExportState::Running { .. }) {
+                    return st;
+                }
+            }
+        };
+        let base = ExportSettings {
+            input: src.clone(), output: dir.join("copy.mp4"), start: 2.0, end: 6.0,
+            short_side: None, portrait: false, video_kbps: None, force_reencode: false, has_audio: true,
+        };
+        assert!(matches!(run(base.clone()), ExportState::Done { .. }));
+        let copy = probe(&exe, &dir.join("copy.mp4")).unwrap();
+        assert!(copy.duration > 3.5 && copy.duration < 6.5, "{}", copy.duration);
+
+        let small = ExportSettings { output: dir.join("small.mp4"), short_side: Some(360), video_kbps: Some(300), ..base };
+        let st = run(small);
+        assert!(matches!(st, ExportState::Done { .. }), "{st:?}");
+        let out = probe(&exe, &dir.join("small.mp4")).unwrap();
+        assert_eq!((out.width, out.height), (640, 360));
+        assert!((out.duration - 4.0).abs() < 0.15, "{}", out.duration);
+        // 4s at 300k video + 128k audio ≈ 214 KB.
+        let size = out.file_size as f64 / 1024.0;
+        assert!(size > 120.0 && size < 320.0, "{size} KB");
+        eprintln!("copy: {:.2}s, small: {size:.0} KB", copy.duration);
+    }
+}
