@@ -109,6 +109,8 @@ pub struct PlayRequest {
     pub has_video: bool,
     /// `Some` to also play the audio track at this volume.
     pub audio: Option<crate::audio::SharedVolume>,
+    /// ffmpeg audio filter for the fades, if any.
+    pub audio_filter: Option<String>,
 }
 
 impl Player {
@@ -133,6 +135,7 @@ impl Player {
                 from: req.from,
                 to: req.to,
                 volume,
+                filter: req.audio_filter.clone(),
                 stop: stop.clone(),
                 go: go.clone(),
                 progress,

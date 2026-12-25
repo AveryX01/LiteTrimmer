@@ -36,6 +36,8 @@ pub struct AudioJob {
     pub from: f64,
     pub to: f64,
     pub volume: SharedVolume,
+    /// ffmpeg audio filter for the fades, if any.
+    pub filter: Option<String>,
     /// Stop as soon as this is set.
     pub stop: Arc<AtomicBool>,
     /// Hold audio until the first video frame is on screen, then start.
@@ -76,6 +78,9 @@ pub fn play(job: AudioJob) -> Option<()> {
         .args([
             "-t", &format!("{:.3}", (job.to - job.from).max(0.0)),
             "-vn", "-sn",
+        ])
+        .args(job.filter.iter().flat_map(|f| ["-af", f.as_str()]))
+        .args([
             "-f", "f32le",
             "-ac", &channels.to_string(),
             "-ar", &rate.to_string(),

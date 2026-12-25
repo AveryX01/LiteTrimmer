@@ -250,6 +250,44 @@ pub fn grab_waveform(exe: &Path, file: &Path, w: u32, h: u32) -> Option<Vec<u8>>
 
 // ---------------------------------------------------------------- export
 
+/// Sound fade lengths in seconds, at the start and end of the trim range.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fade {
+    pub fade_in: f64,
+    pub fade_out: f64,
+}
+
+impl Fade {
+    pub fn active(&self) -> bool {
+        self.fade_in > 0.0 || self.fade_out > 0.0
+    }
+
+    /// Volume (0..=1) at `t` seconds into a clip of `len` seconds. Same ease
+    /// in/out curve as ffmpeg's `hsin`, for drawing.
+    pub fn gain(&self, t: f64, len: f64) -> f64 {
+        let ease = |x: f64| (1.0 - (x.clamp(0.0, 1.0) * std::f64::consts::PI).cos()) / 2.0;
+        let up = if self.fade_in > 0.0 { ease(t / self.fade_in) } else { 1.0 };
+        let down = if self.fade_out > 0.0 { ease((len - t) / self.fade_out) } else { 1.0 };
+        up * down
+    }
+
+    /// Audio filter for a clip of `len` seconds, when decoding begins `offset` seconds into it.
+    pub fn filter(&self, len: f64, offset: f64) -> Option<String> {
+        if !self.active() {
+            return None;
+        }
+        // Shift timestamps so the fades are placed relative to the clip, then back to 0.
+        let mut f = format!("asetpts=PTS-STARTPTS+{offset:.4}/TB");
+        if self.fade_in > 0.0 {
+            f += &format!(",afade=t=in:st=0:d={:.4}:curve=hsin", self.fade_in);
+        }
+        if self.fade_out > 0.0 {
+            f += &format!(",afade=t=out:st={:.4}:d={:.4}:curve=hsin", (len - self.fade_out).max(0.0), self.fade_out);
+        }
+        Some(f + ",asetpts=PTS-STARTPTS")
+    }
+}
+
 /// What an audio-only source is made of, so a re-encode can match it.
 #[derive(Clone, Debug)]
 pub struct AudioSource {
@@ -299,6 +337,8 @@ pub struct ExportSettings {
     pub force_reencode: bool,
     /// Keep an audio track. False if the source has none or the user removed it.
     pub has_audio: bool,
+    /// Sound fades. Ignored without audio.
+    pub fade: Fade,
     /// Set for audio files; the video settings above are then ignored.
     pub audio_only: Option<AudioSource>,
 }
@@ -306,7 +346,14 @@ pub struct ExportSettings {
 pub const AUDIO_KBPS: u32 = 128;
 
 impl ExportSettings {
+    fn fades(&self) -> bool {
+        self.has_audio && self.fade.active()
+    }
+
     pub fn reencodes(&self) -> bool {
+        if self.fades() {
+            return true; // changing the sound needs a re-encode
+        }
         if let Some(src) = &self.audio_only {
             return self.force_reencode || src.always_reencodes();
         }
@@ -322,6 +369,9 @@ impl ExportSettings {
         let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
         push(&["-t", &format!("{:.3}", self.end - self.start)]);
 
+        if let Some(filter) = self.fade.filter(self.end - self.start, 0.0).filter(|_| self.has_audio) {
+            push(&["-af", &filter]);
+        }
         if let Some(src) = &self.audio_only {
             push(&["-map", "0:a:0"]);
             if !self.reencodes() {
@@ -516,7 +566,7 @@ mod tests {
         let base = ExportSettings {
             input: src.clone(), output: dir.join("copy.mp4"), start: 2.0, end: 6.0,
             short_side: None, portrait: false, video_kbps: None, force_reencode: false, has_audio: true,
-            audio_only: None,
+            fade: Fade::default(), audio_only: None,
         };
         assert!(matches!(run(base.clone()), ExportState::Done { .. }));
         let copy = probe(&exe, &dir.join("copy.mp4")).unwrap();
@@ -559,6 +609,7 @@ mod tests {
                 let st = run(ExportSettings {
                     input: src.clone(), output: output.clone(), start: 2.0, end: 6.0,
                     short_side: None, portrait: false, video_kbps: None, force_reencode: exact, has_audio: true,
+                    fade: Fade::default(),
                     audio_only: Some(AudioSource { codec: info.audio_codec.clone(), kbps: info.audio_kbps }),
                 });
                 assert!(matches!(st, ExportState::Done { .. }), "{ext}: {st:?}");
@@ -566,6 +617,48 @@ mod tests {
                 assert_eq!(out.audio_codec, info.audio_codec);
                 assert!((out.duration - 4.0).abs() < 0.1, "{ext} exact={exact}: {}", out.duration);
             }
+        }
+
+        // Fades: measure loudness in the exported file, and in what playback decodes.
+        let peak = |file: &Path, from: f64, filter: Option<String>| {
+            let mut cmd = command(&exe);
+            cmd.args(["-loglevel", "error", "-ss", &from.to_string(), "-i"]).arg(file).args(["-vn", "-ac", "1", "-ar", "8000"]);
+            if let Some(f) = filter {
+                cmd.args(["-t", &(6.0 - from).to_string(), "-af", &f]);
+            }
+            let raw = cmd.args(["-f", "f32le", "-"]).output().unwrap().stdout;
+            let samples: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            // Peak of the 50 ms around `t`.
+            move |t: f64| {
+                let i = (t * 8000.0) as usize;
+                samples[i.saturating_sub(200)..(i + 200).min(samples.len())].iter().fold(0.0f32, |m, s| m.max(s.abs()))
+            }
+        };
+        let fade = Fade { fade_in: 1.0, fade_out: 2.0 };
+        assert!((fade.gain(0.5, 4.0) - 0.5).abs() < 1e-9 && fade.gain(1.5, 4.0) == 1.0 && fade.gain(4.0, 4.0) < 1e-9);
+        for name in ["tone.wav", "tone.mp3", "src.mp4"] {
+            let info = probe(&exe, &dir.join(name)).unwrap();
+            let output = dir.join(format!("faded_{name}"));
+            let st = run(ExportSettings {
+                input: dir.join(name), output: output.clone(), start: 2.0, end: 6.0,
+                short_side: None, portrait: false, video_kbps: None, force_reencode: false, has_audio: true, fade,
+                audio_only: (!info.has_video).then(|| AudioSource { codec: info.audio_codec.clone(), kbps: info.audio_kbps }),
+            });
+            assert!(matches!(st, ExportState::Done { .. }), "{name}: {st:?}");
+            let level = peak(&output, 0.0, None);
+            let full = level(1.5);
+            assert!(full > 0.05, "{name}: {full}");
+            for t in [0.1, 0.5, 1.5, 3.0, 3.8] {
+                let (got, want) = ((level(t) / full) as f64, fade.gain(t, 4.0));
+                assert!((got - want).abs() < 0.12, "{name} at {t}: {got} vs {want}");
+            }
+        }
+        // Playback starting 0.5 s into the range lands on the same curve.
+        let level = peak(&dir.join("tone.wav"), 2.5, fade.filter(4.0, 0.5));
+        let full = level(1.0);
+        for t in [0.1, 1.0, 2.5, 3.3] {
+            let (got, want) = ((level(t) / full) as f64, fade.gain(t + 0.5, 4.0));
+            assert!((got - want).abs() < 0.12, "playback at {t}: {got} vs {want}");
         }
 
         // Cover art must not make an mp3 look like a video.

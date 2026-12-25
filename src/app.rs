@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Strok
 
 use crate::audio::SharedVolume;
 use crate::config;
-use crate::ffmpeg::{self, AudioSource, ExportSettings, ExportState, VideoInfo};
+use crate::ffmpeg::{self, AudioSource, ExportSettings, ExportState, Fade, VideoInfo};
 use crate::preview::{self, FrameWorker, PlayRequest, Player, Request};
 use crate::update;
 
@@ -27,6 +27,8 @@ enum Drag {
     Start,
     End,
     Playhead,
+    FadeIn,
+    FadeOut,
 }
 
 struct Video {
@@ -34,6 +36,8 @@ struct Video {
     start: f64,
     end: f64,
     playhead: f64,
+    /// Sound fades, always kept short enough to fit the range.
+    fade: Fade,
     start_text: String,
     end_text: String,
     preview_w: u32,
@@ -60,6 +64,7 @@ impl Video {
             start: 0.0,
             end: info.duration,
             playhead: 0.0,
+            fade: Fade::default(),
             start_text: ffmpeg::format_time(0.0),
             end_text: ffmpeg::format_time(info.duration),
             preview_w,
@@ -79,12 +84,19 @@ impl Video {
     fn set_start(&mut self, t: f64) {
         self.start = t.clamp(0.0, (self.end - MIN_LEN).max(0.0));
         self.playhead = self.start;
-        self.player = None;
+        self.set_fade(self.fade);
     }
 
     fn set_end(&mut self, t: f64) {
         self.end = t.clamp((self.start + MIN_LEN).min(self.info.duration), self.info.duration);
         self.playhead = self.end;
+        self.set_fade(self.fade);
+    }
+
+    /// Stops playback, since the running player has the old range and fades.
+    fn set_fade(&mut self, fade: Fade) {
+        let fade_in = fade.fade_in.clamp(0.0, self.len());
+        self.fade = Fade { fade_in, fade_out: fade.fade_out.clamp(0.0, self.len() - fade_in) };
         self.player = None;
     }
 
@@ -112,6 +124,7 @@ impl Video {
                 height: self.preview_h,
                 has_video: self.info.has_video,
                 audio: self.info.has_audio.then(|| volume.shared.clone()),
+                audio_filter: self.fade.filter(self.len(), from - self.start),
             },
         ));
     }
@@ -360,6 +373,7 @@ impl App {
             video_kbps: self.video_kbps(v),
             force_reencode: self.accurate_cut,
             has_audio: v.info.has_audio && !self.remove_audio,
+            fade: v.fade,
             audio_only: (!v.info.has_video)
                 .then(|| AudioSource { codec: v.info.audio_codec.clone(), kbps: v.info.audio_kbps }),
         }
@@ -680,7 +694,7 @@ impl App {
         }
 
         let settings = self.settings(v, PathBuf::new());
-        let other_reencode = settings.short_side.is_some() || settings.video_kbps.is_some();
+        let other_reencode = settings.short_side.is_some() || settings.video_kbps.is_some() || (settings.has_audio && settings.fade.active());
         ui.add_enabled_ui(!other_reencode, |ui| {
             ui.checkbox(&mut self.accurate_cut, "Frame-accurate cut")
                 .on_hover_text("Re-encodes so the cut lands exactly on your frame. Without it, the copy starts at the nearest keyframe before Start.");
@@ -699,8 +713,10 @@ impl App {
         let lossless = settings.audio_only.as_ref().is_some_and(|a| a.lossless());
         let forced = settings.audio_only.as_ref().is_some_and(|a| a.always_reencodes());
         if !forced {
-            ui.checkbox(&mut self.accurate_cut, "Exact cut")
-                .on_hover_text("Re-encodes at the same bitrate so the cut lands exactly on your times. Without it, the cut can be off by a few hundredths of a second.");
+            ui.add_enabled_ui(!settings.fade.active(), |ui| {
+                ui.checkbox(&mut self.accurate_cut, "Exact cut")
+                    .on_hover_text("Re-encodes at the same bitrate so the cut lands exactly on your times. Without it, the cut can be off by a few hundredths of a second.");
+            });
         }
         let mode = if lossless {
             "Lossless, exact cut"
@@ -765,7 +781,23 @@ impl App {
             ui.label("Length");
             ui.label(egui::RichText::new(ffmpeg::format_time(v.len())).monospace().color(ACCENT));
             ui.end_row();
+            if v.info.has_audio && !(v.info.has_video && self.remove_audio) {
+                let (mut fade, len) = (v.fade, v.len());
+                let max = (len - fade.fade_out, len - fade.fade_in);
+                for (label, value, max) in [("Fade in", &mut fade.fade_in, max.0), ("Fade out", &mut fade.fade_out, max.1)] {
+                    ui.label(label);
+                    ui.add(egui::DragValue::new(value).speed(0.02).range(0.0..=max.max(0.0)).max_decimals(2).suffix(" s"))
+                        .on_hover_text("Fades the sound. Drag or click to type, or Alt + drag on the timeline.");
+                    ui.end_row();
+                }
+                if fade != v.fade {
+                    v.set_fade(fade);
+                }
+            }
         });
+        if v.info.has_video && v.info.has_audio && !self.remove_audio && v.fade.active() {
+            ui.label(egui::RichText::new("Fades the sound only, not the picture.").small().color(Color32::GRAY));
+        }
         ui.separator();
 
         // ---- output
@@ -877,9 +909,31 @@ fn draw_waveform(ui: &egui::Ui, avail: Rect, tex: egui::TextureId, v: &Video) {
     ui.painter().image(tex, rect, uv, Color32::from_gray(70));
     let sel = Rect::from_min_max(pos2(x_of(v.start), rect.top()), pos2(x_of(v.end), rect.bottom()));
     ui.painter().rect_filled(sel, 0.0, ACCENT.gamma_multiply(0.06));
-    ui.painter().with_clip_rect(sel).image(tex, rect, uv, ACCENT);
+    // The lit part as a strip whose height follows the fades (the picture has a
+    // square-root scale, so the height does too).
+    let mut mesh = egui::Mesh::with_texture(tex);
+    for t in fade_points(v) {
+        let h = (v.fade.gain(t - v.start, v.len()) as f32).sqrt() * rect.height() / 2.0;
+        let u = (t / v.info.duration) as f32;
+        for (y, uv_y) in [(rect.center().y - h, 0.0), (rect.center().y + h, 1.0)] {
+            mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x_of(t), y), uv: pos2(u, uv_y), color: ACCENT });
+        }
+        let n = mesh.vertices.len() as u32;
+        if n >= 4 {
+            mesh.add_triangle(n - 4, n - 3, n - 2);
+            mesh.add_triangle(n - 3, n - 2, n - 1);
+        }
+    }
+    ui.painter().add(mesh);
     let x = x_of(v.playhead);
     ui.painter().line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(2.0, Color32::WHITE));
+}
+
+/// Times across the trim range, dense where the volume is changing.
+fn fade_points(v: &Video) -> Vec<f64> {
+    const STEPS: usize = 24;
+    let steps = |from: f64, len: f64| (0..=STEPS).map(move |i| from + len * i as f64 / STEPS as f64);
+    steps(v.start, v.fade.fade_in).chain(steps(v.end - v.fade.fade_out, v.fade.fade_out)).collect()
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
@@ -954,11 +1008,19 @@ fn timeline_panel(ui: &mut egui::Ui, v: &mut Video, enabled: bool, toggle_play: 
             }
         };
         if let Some(p) = pointer {
-            if resp.hovered() && matches!(near(p), Drag::Start | Drag::End) {
+            // Alt + drag sets the fade at whichever end is closer.
+            let alt = v.info.has_audio && ui.input(|i| i.modifiers.alt);
+            if resp.hovered() && (alt || matches!(near(p), Drag::Start | Drag::End)) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             if resp.drag_started() {
-                v.drag = near(p);
+                v.drag = if !alt {
+                    near(p)
+                } else if p.x < (x_of(v.start) + x_of(v.end)) / 2.0 {
+                    Drag::FadeIn
+                } else {
+                    Drag::FadeOut
+                };
             }
             if resp.drag_started() || resp.clicked() {
                 v.player = None;
@@ -973,6 +1035,11 @@ fn timeline_panel(ui: &mut egui::Ui, v: &mut Video, enabled: bool, toggle_play: 
                     Drag::Start => v.set_start(t),
                     Drag::End => v.set_end(t),
                     Drag::Playhead => v.playhead = t,
+                    Drag::FadeIn => {
+                        let max = v.len() - v.fade.fade_out;
+                        v.set_fade(Fade { fade_in: (t - v.start).min(max), ..v.fade });
+                    }
+                    Drag::FadeOut => v.set_fade(Fade { fade_out: v.end - t, ..v.fade }),
                     Drag::None => {}
                 }
             }
@@ -1003,6 +1070,24 @@ fn timeline_panel(ui: &mut egui::Ui, v: &mut Video, enabled: bool, toggle_play: 
     painter.rect_filled(sel, 0.0, ACCENT.gamma_multiply(0.18));
     painter.line_segment([sel.left_top(), sel.right_top()], Stroke::new(2.0, ACCENT));
     painter.line_segment([sel.left_bottom(), sel.right_bottom()], Stroke::new(2.0, ACCENT));
+
+    // Volume curve, with everything above it (the faded-away part) darkened.
+    if v.fade.active() {
+        let y_of = |t: f64| sel.bottom() - 2.0 - v.fade.gain(t - v.start, v.len()) as f32 * (sel.height() - 4.0);
+        let curve: Vec<Pos2> = fade_points(v).into_iter().map(|t| pos2(x_of(t), y_of(t))).collect();
+        let mut shade = egui::Mesh::default();
+        for (i, p) in curve.iter().enumerate() {
+            shade.colored_vertex(pos2(p.x, sel.top() + 1.0), Color32::from_black_alpha(130));
+            shade.colored_vertex(*p, Color32::from_black_alpha(130));
+            if i > 0 {
+                let n = 2 * i as u32;
+                shade.add_triangle(n - 2, n - 1, n);
+                shade.add_triangle(n - 1, n, n + 1);
+            }
+        }
+        painter.add(shade);
+        painter.add(egui::Shape::line(curve, Stroke::new(1.5, ACCENT)));
+    }
 
     let handle = |x: f32, left: bool, active: bool| {
         let r = if left {
@@ -1046,6 +1131,7 @@ fn help_icon(ui: &mut egui::Ui) {
         egui::Grid::new("keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             for (key, what) in [
                 ("Shift + drag", "Holding Shift constrains the playhead within the trim range"),
+                ("Alt + drag", "Fade the sound in or out, from the nearer end"),
                 ("Space", "Play / pause the trimmed range"),
                 ("← / →", "Step one frame (50 ms for audio)"),
                 ("Shift + ← / →", "Step one second"),
