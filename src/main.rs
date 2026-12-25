@@ -7,6 +7,7 @@ mod config;
 mod ffmpeg;
 mod icon;
 mod preview;
+mod update;
 
 use std::sync::Arc;
 

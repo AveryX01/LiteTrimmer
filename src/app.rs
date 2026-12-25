@@ -1,16 +1,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use crate::audio::SharedVolume;
 use crate::config;
-use crate::ffmpeg::{self, ExportSettings, ExportState, VideoInfo};
+use crate::ffmpeg::{self, AudioSource, ExportSettings, ExportState, VideoInfo};
 use crate::preview::{self, FrameWorker, PlayRequest, Player, Request};
+use crate::update;
 
 const ACCENT: Color32 = Color32::from_rgb(255, 170, 60);
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "mov", "webm", "avi", "m4v", "wmv", "flv", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "gif"];
+const AUDIO_EXTS: &[&str] = &["mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma", "aiff", "aif"];
+/// Pixel size of the waveform drawn for audio files.
+const WAVE_SIZE: (u32, u32) = (1600, 400);
 /// Short-side resolutions offered in the dropdown.
 const RESOLUTIONS: &[u32] = &[2160, 1440, 1080, 720, 540, 480, 360, 240];
 /// Shortest clip the handles allow.
@@ -49,7 +54,8 @@ enum RateMode {
 
 impl Video {
     fn new(info: VideoInfo) -> Self {
-        let (preview_w, preview_h) = preview::preview_size(info.width, info.height);
+        let (preview_w, preview_h) =
+            if info.has_video { preview::preview_size(info.width, info.height) } else { WAVE_SIZE };
         Self {
             start: 0.0,
             end: info.duration,
@@ -86,10 +92,6 @@ impl Video {
         1.0 / self.info.fps.max(1.0)
     }
 
-    fn audio_kbps(&self) -> f64 {
-        if self.info.has_audio { ffmpeg::AUDIO_KBPS as f64 } else { 0.0 }
-    }
-
     /// Start playing the trim range (from the playhead if it's inside), or stop.
     fn toggle_play(&mut self, exe: &Path, ctx: &egui::Context, volume: &Volume) {
         if self.player.take().is_some() {
@@ -108,6 +110,7 @@ impl Video {
                 fps: self.info.fps,
                 width: self.preview_w,
                 height: self.preview_h,
+                has_video: self.info.has_video,
                 audio: self.info.has_audio.then(|| volume.shared.clone()),
             },
         ));
@@ -142,6 +145,7 @@ pub struct App {
     bitrate_text: String,
     size_text: String,
     accurate_cut: bool,
+    remove_audio: bool,
     /// Off = save next to the source clip.
     custom_out: bool,
     out_dir: Option<PathBuf>,
@@ -150,6 +154,9 @@ pub struct App {
 
     export_state: Arc<Mutex<ExportState>>,
     cancel: Arc<AtomicBool>,
+    update_check: Receiver<String>,
+    /// Tag of a newer release, until dismissed.
+    new_version: Option<String>,
     ctx: egui::Context,
 }
 
@@ -208,11 +215,17 @@ impl App {
             bitrate_text: "2500".into(),
             size_text: "10".into(),
             accurate_cut: false,
+            remove_audio: false,
             custom_out: config::load("custom_output").as_deref() == Some("1"),
             out_dir: config::load("output_dir").map(PathBuf::from).filter(|p| p.is_dir()),
             export_state: Arc::default(),
             cancel: Arc::default(),
             volume: Volume::load(),
+            update_check: {
+                let ctx = ctx.clone();
+                update::check(move || ctx.request_repaint())
+            },
+            new_version: None,
             ctx: ctx.clone(),
         }
     }
@@ -238,8 +251,10 @@ impl App {
 
     fn pick_video(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Open video")
+            .set_title("Open video or audio")
+            .add_filter("Video & audio", &[VIDEO_EXTS, AUDIO_EXTS].concat())
             .add_filter("Video", VIDEO_EXTS)
+            .add_filter("Audio", AUDIO_EXTS)
             .add_filter("All files", &["*"])
             .pick_file()
         {
@@ -256,7 +271,7 @@ impl App {
             Ok(info) => {
                 // Drop a resolution choice that would upscale the new file.
                 let short = info.width.min(info.height);
-                if self.short_side.is_some_and(|s| s >= short) {
+                if info.has_video && self.short_side.is_some_and(|s| s >= short) {
                     self.short_side = None;
                 }
                 self.video = Some(Video::new(info));
@@ -270,7 +285,7 @@ impl App {
     /// Video bitrate to encode at, from whichever field is active. `None` if
     /// compression is off or the input is unusable.
     fn video_kbps(&self, v: &Video) -> Option<u32> {
-        if !self.compress {
+        if !self.compress || !v.info.has_video {
             return None;
         }
         let kbps = match self.rate_mode {
@@ -278,7 +293,7 @@ impl App {
             RateMode::Size => {
                 let mb = self.size_text.trim().parse::<f64>().ok()?;
                 // 3% headroom for container overhead and rate-control drift.
-                mb * MIB * 8.0 / 1000.0 / v.len() * 0.97 - v.audio_kbps()
+                mb * MIB * 8.0 / 1000.0 / v.len() * 0.97 - self.audio_kbps(v)
             }
         };
         (kbps >= 50.0).then(|| kbps.round() as u32)
@@ -293,7 +308,7 @@ impl App {
             match mode {
                 RateMode::Bitrate => self.bitrate_text = k.to_string(),
                 RateMode::Size => {
-                    let mb = (k as f64 + v.audio_kbps()) * 1000.0 / 8.0 * v.len() / MIB;
+                    let mb = (k as f64 + self.audio_kbps(v)) * 1000.0 / 8.0 * v.len() / MIB;
                     self.size_text = format!("{mb:.1}");
                 }
             }
@@ -320,7 +335,7 @@ impl App {
             _ => src.parent().map(Path::to_path_buf).unwrap_or_default(),
         };
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-        let ext = if self.settings(v, PathBuf::new()).reencodes() {
+        let ext = if v.info.has_video && self.settings(v, PathBuf::new()).reencodes() {
             "mp4"
         } else {
             src.extension().and_then(|e| e.to_str()).unwrap_or("mp4")
@@ -344,18 +359,29 @@ impl App {
             portrait: v.portrait(),
             video_kbps: self.video_kbps(v),
             force_reencode: self.accurate_cut,
-            has_audio: v.info.has_audio,
+            has_audio: v.info.has_audio && !self.remove_audio,
+            audio_only: (!v.info.has_video)
+                .then(|| AudioSource { codec: v.info.audio_codec.clone(), kbps: v.info.audio_kbps }),
         }
+    }
+
+    /// Audio bitrate the export will spend, for size math.
+    fn audio_kbps(&self, v: &Video) -> f64 {
+        if v.info.has_audio && !self.remove_audio { ffmpeg::AUDIO_KBPS as f64 } else { 0.0 }
     }
 
     /// (bytes, is_rough)
     fn estimate(&self, v: &Video) -> (f64, bool) {
+        // Audio files keep their format and bitrate (and leave cover art behind).
+        if let (false, Some(k)) = (v.info.has_video, v.info.audio_kbps) {
+            return (k * 1000.0 / 8.0 * v.len(), false);
+        }
         let s = self.settings(v, PathBuf::new());
-        if !s.reencodes() {
+        if !s.reencodes() || !v.info.has_video {
             return (v.info.file_size as f64 * v.len() / v.info.duration, false);
         }
         if let Some(k) = s.video_kbps {
-            return ((k as f64 + v.audio_kbps()) * 1000.0 / 8.0 * v.len() * 1.01, false);
+            return ((k as f64 + self.audio_kbps(v)) * 1000.0 / 8.0 * v.len() * 1.01, false);
         }
         // Quality mode: assume roughly the source bitrate, scaled by pixel count.
         let pixel_ratio = match s.short_side {
@@ -417,13 +443,32 @@ impl eframe::App for App {
         if let Some(v) = &mut self.video {
             if let Some(player) = &v.player {
                 if let Some((t, image)) = player.take_frame() {
-                    v.texture = Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR));
+                    if let Some(image) = image {
+                        v.texture = Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR));
+                    }
                     v.playhead = t;
                 }
                 if player.finished() {
                     v.player = None;
                 }
             }
+        }
+
+        if let Ok(tag) = self.update_check.try_recv() {
+            self.new_version = Some(tag);
+        }
+        if let Some(tag) = self.new_version.clone() {
+            egui::Panel::top("update").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("LiteTrimmer {tag} is available (you have {}).", update::CURRENT));
+                    ui.hyperlink_to("Open download page", update::LATEST_URL);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            self.new_version = None;
+                        }
+                    });
+                });
+            });
         }
 
         if self.ffmpeg.is_none() {
@@ -450,8 +495,9 @@ impl eframe::App for App {
 
             // Ask for a new frame when the playhead moved (playback brings its own).
             let last_frame = (video.info.duration - video.frame_len()).max(0.0);
-            let t = video.playhead.min(last_frame);
-            if video.player.is_some() {
+            // An audio file's waveform never changes, so it's only requested once.
+            let t = if video.info.has_video { video.playhead.min(last_frame) } else { 0.0 };
+            if video.player.is_some() && video.info.has_video {
                 video.requested = Some(t);
             } else if video.requested != Some(t) {
                 video.requested = Some(t);
@@ -461,6 +507,7 @@ impl eframe::App for App {
                     time: t,
                     width: video.preview_w,
                     height: video.preview_h,
+                    waveform: !video.info.has_video,
                 });
             }
             self.video = Some(video);
@@ -505,7 +552,7 @@ impl App {
             StrokeKind::Inside,
         );
         let c = rect.center();
-        painter.text(c - vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, "Drop a video here",
+        painter.text(c - vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, "Drop a video or audio file here",
             egui::FontId::proportional(26.0), Color32::from_gray(220));
         painter.text(c + vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, "or click to browse",
             egui::FontId::proportional(16.0), Color32::from_gray(140));
@@ -522,10 +569,14 @@ impl App {
         let avail = ui.available_rect_before_wrap();
         ui.painter().rect_filled(avail, 0.0, Color32::from_gray(12));
         if let Some(tex) = &v.texture {
-            let size = tex.resolution_vec2();
-            let scale = (avail.width() / size.x).min(avail.height() / size.y);
-            let rect = Rect::from_center_size(avail.center(), size * scale);
-            ui.painter().image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if !v.info.has_video {
+                draw_waveform(ui, avail, tex.id(), v);
+            } else {
+                let size = tex.resolution_vec2();
+                let scale = (avail.width() / size.x).min(avail.height() / size.y);
+                let rect = Rect::from_center_size(avail.center(), size * scale);
+                ui.painter().image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
         } else {
             ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, "Loading preview…",
                 egui::FontId::proportional(16.0), Color32::GRAY);
@@ -576,59 +627,8 @@ impl App {
         }
     }
 
-    fn side_panel(&mut self, ui: &mut egui::Ui, v: &mut Video, want_open: &mut bool) {
-        let busy = self.exporting();
-        ui.add_space(6.0);
-
-        // ---- file
-        let name = v.info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(&name).strong().size(15.0)).truncate())
-                .on_hover_text(v.info.path.display().to_string());
-        });
-        ui.label(
-            egui::RichText::new(format!(
-                "{}×{} · {:.2} fps · {}\n{} · {}",
-                v.info.width, v.info.height, v.info.fps, v.info.video_codec,
-                ffmpeg::format_time(v.info.duration), format_size(v.info.file_size as f64),
-            ))
-            .small()
-            .color(Color32::GRAY),
-        );
-        if ui.add_enabled(!busy, egui::Button::new("Open another…")).clicked() {
-            *want_open = true;
-        }
-        ui.separator();
-
-        // ---- trim
-        section(ui, "Trim");
-        egui::Grid::new("trim").num_columns(3).spacing([8.0, 8.0]).show(ui, |ui| {
-            ui.label("Start");
-            if let Some(t) = time_field(ui, &mut v.start_text, v.start) {
-                v.set_start(t);
-            }
-            if ui.button("⏵ playhead").on_hover_text("Set start to the playhead (I)").clicked() {
-                let t = v.playhead;
-                v.set_start(t);
-            }
-            ui.end_row();
-            ui.label("End");
-            if let Some(t) = time_field(ui, &mut v.end_text, v.end) {
-                v.set_end(t);
-            }
-            if ui.button("⏵ playhead").on_hover_text("Set end to the playhead (O)").clicked() {
-                let t = v.playhead;
-                v.set_end(t);
-            }
-            ui.end_row();
-            ui.label("Length");
-            ui.label(egui::RichText::new(ffmpeg::format_time(v.len())).monospace().color(ACCENT));
-            ui.end_row();
-        });
-        ui.separator();
-
-        // ---- output
-        section(ui, "Output");
+    /// Output options for videos.
+    fn video_output(&mut self, ui: &mut egui::Ui, v: &Video) {
         let short = v.short_side();
         let label_for = |s: Option<u32>| match s {
             None => format!("Original ({}×{})", v.info.width, v.info.height),
@@ -675,6 +675,10 @@ impl App {
             }
         }
 
+        if v.info.has_audio {
+            ui.checkbox(&mut self.remove_audio, "Remove Audio");
+        }
+
         let settings = self.settings(v, PathBuf::new());
         let other_reencode = settings.short_side.is_some() || settings.video_kbps.is_some();
         ui.add_enabled_ui(!other_reencode, |ui| {
@@ -687,6 +691,90 @@ impl App {
             "Stream copy: fast & lossless, cuts on keyframes"
         };
         ui.label(egui::RichText::new(mode).small().color(Color32::GRAY));
+    }
+
+    /// Output options for audio files: always the source's own format.
+    fn audio_output(&mut self, ui: &mut egui::Ui, v: &Video) {
+        let settings = self.settings(v, PathBuf::new());
+        let lossless = settings.audio_only.as_ref().is_some_and(|a| a.lossless());
+        let forced = settings.audio_only.as_ref().is_some_and(|a| a.always_reencodes());
+        if !forced {
+            ui.checkbox(&mut self.accurate_cut, "Exact cut")
+                .on_hover_text("Re-encodes at the same bitrate so the cut lands exactly on your times. Without it, the cut can be off by a few hundredths of a second.");
+        }
+        let mode = if lossless {
+            "Lossless, exact cut"
+        } else if settings.reencodes() {
+            "Exact cut: re-encode, same format and bitrate"
+        } else {
+            "Stream copy: fast & lossless"
+        };
+        ui.label(egui::RichText::new(mode).small().color(Color32::GRAY));
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui, v: &mut Video, want_open: &mut bool) {
+        let busy = self.exporting();
+        ui.add_space(6.0);
+
+        // ---- file
+        let name = v.info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&name).strong().size(15.0)).truncate())
+                .on_hover_text(v.info.path.display().to_string());
+        });
+        let format = if v.info.has_video {
+            format!("{}×{} · {:.2} fps · {}", v.info.width, v.info.height, v.info.fps, v.info.video_codec)
+        } else {
+            let rate = v.info.audio_kbps.map(|k| format!(" · {k:.0} kbps")).unwrap_or_default();
+            format!("Audio · {}{rate}", v.info.audio_codec)
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "{format}\n{} · {}",
+                ffmpeg::format_time(v.info.duration), format_size(v.info.file_size as f64),
+            ))
+            .small()
+            .color(Color32::GRAY),
+        );
+        if ui.add_enabled(!busy, egui::Button::new("Open another…")).clicked() {
+            *want_open = true;
+        }
+        ui.separator();
+
+        // ---- trim
+        section(ui, "Trim");
+        egui::Grid::new("trim").num_columns(3).spacing([8.0, 8.0]).show(ui, |ui| {
+            ui.label("Start");
+            if let Some(t) = time_field(ui, &mut v.start_text, v.start) {
+                v.set_start(t);
+            }
+            if ui.button("⏵ playhead").on_hover_text("Set start to the playhead (I)").clicked() {
+                let t = v.playhead;
+                v.set_start(t);
+            }
+            ui.end_row();
+            ui.label("End");
+            if let Some(t) = time_field(ui, &mut v.end_text, v.end) {
+                v.set_end(t);
+            }
+            if ui.button("⏵ playhead").on_hover_text("Set end to the playhead (O)").clicked() {
+                let t = v.playhead;
+                v.set_end(t);
+            }
+            ui.end_row();
+            ui.label("Length");
+            ui.label(egui::RichText::new(ffmpeg::format_time(v.len())).monospace().color(ACCENT));
+            ui.end_row();
+        });
+        ui.separator();
+
+        // ---- output
+        section(ui, "Output");
+        if v.info.has_video {
+            self.video_output(ui, v);
+        } else {
+            self.audio_output(ui, v);
+        }
         ui.separator();
 
         // ---- destination
@@ -724,7 +812,7 @@ impl App {
         }
         ui.add_space(6.0);
 
-        let can_export = !busy && (!self.compress || self.video_kbps(v).is_some());
+        let can_export = !busy && (!self.compress || !v.info.has_video || self.video_kbps(v).is_some());
         let export = ui.add_enabled(
             can_export,
             egui::Button::new(egui::RichText::new("Export").size(18.0).strong().color(Color32::BLACK))
@@ -778,6 +866,20 @@ impl App {
             });
         });
     }
+}
+
+/// The waveform, lined up with the timeline below it: trim range lit, rest dimmed.
+fn draw_waveform(ui: &egui::Ui, avail: Rect, tex: egui::TextureId, v: &Video) {
+    let size = vec2(avail.width() - 2.0 * HANDLE_W, (avail.height() * 0.8).min(320.0));
+    let rect = Rect::from_center_size(avail.center(), size);
+    let x_of = |t: f64| rect.left() + (t / v.info.duration) as f32 * rect.width();
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    ui.painter().image(tex, rect, uv, Color32::from_gray(70));
+    let sel = Rect::from_min_max(pos2(x_of(v.start), rect.top()), pos2(x_of(v.end), rect.bottom()));
+    ui.painter().rect_filled(sel, 0.0, ACCENT.gamma_multiply(0.06));
+    ui.painter().with_clip_rect(sel).image(tex, rect, uv, ACCENT);
+    let x = x_of(v.playhead);
+    ui.painter().line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(2.0, Color32::WHITE));
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
@@ -945,7 +1047,7 @@ fn help_icon(ui: &mut egui::Ui) {
             for (key, what) in [
                 ("Shift + drag", "Holding Shift constrains the playhead within the trim range"),
                 ("Space", "Play / pause the trimmed range"),
-                ("← / →", "Step one frame"),
+                ("← / →", "Step one frame (50 ms for audio)"),
                 ("Shift + ← / →", "Step one second"),
                 ("I / O", "Set start / end at the playhead"),
                 ("Home / End", "Jump to start / end"),

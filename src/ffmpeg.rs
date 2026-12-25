@@ -1,5 +1,5 @@
-//! Everything that talks to ffmpeg: finding it, probing a video,
-//! grabbing preview frames and running the actual export.
+//! Everything that talks to ffmpeg: finding it, probing a file,
+//! grabbing preview frames / waveforms and running the actual export.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -72,6 +72,8 @@ pub fn detect() -> Option<PathBuf> {
 #[derive(Clone, Debug, Default)]
 pub struct VideoInfo {
     pub path: PathBuf,
+    /// False for audio files (mp3, wav, ...), including ones with cover art.
+    pub has_video: bool,
     pub duration: f64,
     /// Display size (rotation already applied).
     pub width: u32,
@@ -82,6 +84,15 @@ pub struct VideoInfo {
     pub audio_kbps: Option<f64>,
     pub has_audio: bool,
     pub video_codec: String,
+    pub audio_codec: String,
+}
+
+/// "Frames" per second for audio files: the arrow keys step 50 ms.
+const AUDIO_STEP_FPS: f64 = 20.0;
+
+/// The codec name right after `Video:` / `Audio:`.
+fn codec_name(after: &str) -> String {
+    after.split([',', ' ']).find(|s| !s.is_empty()).unwrap_or("").to_string()
 }
 
 /// Probe a file by parsing `ffmpeg -i` output (works without ffprobe).
@@ -114,7 +125,7 @@ pub fn probe(exe: &Path, file: &Path) -> Result<VideoInfo, String> {
             }
             found_video = true;
             let after = &line[line.find("Video:").unwrap() + 6..];
-            info.video_codec = after.split([',', ' ']).find(|s| !s.is_empty()).unwrap_or("").to_string();
+            info.video_codec = codec_name(after);
             for tok in after.split([',', ' ', '[', ']']) {
                 if let Some((w, h)) = tok.split_once('x') {
                     if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
@@ -129,6 +140,7 @@ pub fn probe(exe: &Path, file: &Path) -> Result<VideoInfo, String> {
             info.video_kbps = number_before(after, " kb/s");
         } else if line.starts_with("Stream #") && line.contains("Audio:") && !info.has_audio {
             info.has_audio = true;
+            info.audio_codec = codec_name(&line[line.find("Audio:").unwrap() + 6..]);
             info.audio_kbps = number_before(line, " kb/s");
         } else if let Some(i) = line.find("rotation of ") {
             if found_video && rotation == 0.0 {
@@ -137,12 +149,15 @@ pub fn probe(exe: &Path, file: &Path) -> Result<VideoInfo, String> {
         }
     }
 
-    if !found_video || info.width == 0 {
+    info.has_video = found_video;
+    if !found_video && info.has_audio {
+        info.fps = AUDIO_STEP_FPS;
+    } else if info.width == 0 {
         let last = text.lines().last().unwrap_or("").trim().to_string();
-        return Err(if last.is_empty() { "No video stream found.".into() } else { last });
+        return Err(if last.is_empty() { "No video or audio found.".into() } else { last });
     }
     if info.duration <= 0.0 {
-        return Err("Couldn't read the video's duration.".into());
+        return Err("Couldn't read the file's duration.".into());
     }
     // ffmpeg auto-rotates when decoding, so swap the reported size for portrait phone clips.
     if (rotation.abs() - 90.0).abs() < 1.0 || (rotation.abs() - 270.0).abs() < 1.0 {
@@ -216,7 +231,57 @@ pub fn grab_frame(exe: &Path, file: &Path, time: f64, w: u32, h: u32) -> Option<
     (out.stdout.len() >= want).then(|| out.stdout[..want].to_vec())
 }
 
+/// Draw the whole file's waveform, white on transparent, as `w`x`h` RGBA.
+pub fn grab_waveform(exe: &Path, file: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
+    let filter = format!(
+        "[0:a:0]aformat=channel_layouts=mono,showwavespic=s={w}x{h}:colors=white:scale=sqrt:draw=full:filter=peak,format=rgba"
+    );
+    let out = command(exe)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(file)
+        .args(["-filter_complex", &filter, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let want = (w * h * 4) as usize;
+    (out.stdout.len() >= want).then(|| out.stdout[..want].to_vec())
+}
+
 // ---------------------------------------------------------------- export
+
+/// What an audio-only source is made of, so a re-encode can match it.
+#[derive(Clone, Debug)]
+pub struct AudioSource {
+    pub codec: String,
+    pub kbps: Option<f64>,
+}
+
+impl AudioSource {
+    /// Re-encoding these loses nothing, so they always get sample-exact cuts.
+    /// (Stream-copied FLAC would also keep the original's length in its header.)
+    pub fn lossless(&self) -> bool {
+        self.codec.starts_with("pcm_") || matches!(self.codec.as_str(), "flac" | "alac")
+    }
+
+    /// Never stream-copied. Vorbis copies start on a page boundary, which can
+    /// leave up to a second of extra sound before Start.
+    pub fn always_reencodes(&self) -> bool {
+        self.lossless() || self.codec == "vorbis"
+    }
+
+    /// ffmpeg encoder that writes this codec, if it isn't just the default.
+    fn encoder(&self) -> Option<&str> {
+        match self.codec.as_str() {
+            "mp3" => Some("libmp3lame"),
+            "vorbis" => Some("libvorbis"),
+            "opus" => Some("libopus"),
+            "aac" => Some("aac"),
+            c if self.lossless() => Some(c),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ExportSettings {
@@ -232,13 +297,19 @@ pub struct ExportSettings {
     pub video_kbps: Option<u32>,
     /// Re-encode even with no scale/bitrate, for frame-accurate cuts.
     pub force_reencode: bool,
+    /// Keep an audio track. False if the source has none or the user removed it.
     pub has_audio: bool,
+    /// Set for audio files; the video settings above are then ignored.
+    pub audio_only: Option<AudioSource>,
 }
 
 pub const AUDIO_KBPS: u32 = 128;
 
 impl ExportSettings {
     pub fn reencodes(&self) -> bool {
+        if let Some(src) = &self.audio_only {
+            return self.force_reencode || src.always_reencodes();
+        }
         self.force_reencode || self.short_side.is_some() || self.video_kbps.is_some()
     }
 
@@ -251,10 +322,30 @@ impl ExportSettings {
         let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
         push(&["-t", &format!("{:.3}", self.end - self.start)]);
 
-        if !self.reencodes() {
-            push(&["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero"]);
+        if let Some(src) = &self.audio_only {
+            push(&["-map", "0:a:0"]);
+            if !self.reencodes() {
+                push(&["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+            } else {
+                // Same format, and same bitrate where that applies.
+                if let Some(enc) = src.encoder() {
+                    push(&["-c:a", enc]);
+                }
+                if let (false, Some(k)) = (src.lossless(), src.kbps) {
+                    push(&["-b:a", &format!("{k:.0}k")]);
+                }
+            }
+        } else if !self.reencodes() {
+            push(&["-map", "0:v:0"]);
+            if self.has_audio {
+                push(&["-map", "0:a?"]);
+            }
+            push(&["-c", "copy", "-avoid_negative_ts", "make_zero"]);
         } else {
-            push(&["-map", "0:v:0", "-map", "0:a:0?"]);
+            push(&["-map", "0:v:0"]);
+            if self.has_audio {
+                push(&["-map", "0:a:0?"]);
+            }
             if let Some(n) = self.short_side {
                 let filter = if self.portrait { format!("scale={n}:-2") } else { format!("scale=-2:{n}") };
                 push(&["-vf", &filter]);
@@ -272,8 +363,11 @@ impl ExportSettings {
                 push(&["-c:a", "aac", "-b:a", &format!("{AUDIO_KBPS}k")]);
             }
         }
+        if !self.has_audio && self.audio_only.is_none() {
+            push(&["-an"]);
+        }
         let ext = self.output.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+        if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "m4a") {
             push(&["-movflags", "+faststart"]);
         }
         a.push(self.output.to_string_lossy().into_owned());
@@ -422,10 +516,18 @@ mod tests {
         let base = ExportSettings {
             input: src.clone(), output: dir.join("copy.mp4"), start: 2.0, end: 6.0,
             short_side: None, portrait: false, video_kbps: None, force_reencode: false, has_audio: true,
+            audio_only: None,
         };
         assert!(matches!(run(base.clone()), ExportState::Done { .. }));
         let copy = probe(&exe, &dir.join("copy.mp4")).unwrap();
         assert!(copy.duration > 3.5 && copy.duration < 6.5, "{}", copy.duration);
+
+        // Remove audio, both as a stream copy and as a re-encode.
+        for (name, reencode) in [("mute_copy.mp4", false), ("mute_enc.mp4", true)] {
+            let s = ExportSettings { output: dir.join(name), has_audio: false, force_reencode: reencode, ..base.clone() };
+            assert!(matches!(run(s), ExportState::Done { .. }));
+            assert!(!probe(&exe, &dir.join(name)).unwrap().has_audio, "{name} still has audio");
+        }
 
         let small = ExportSettings { output: dir.join("small.mp4"), short_side: Some(360), video_kbps: Some(300), ..base };
         let st = run(small);
@@ -437,5 +539,47 @@ mod tests {
         let size = out.file_size as f64 / 1024.0;
         assert!(size > 120.0 && size < 320.0, "{size} KB");
         eprintln!("copy: {:.2}s, small: {size:.0} KB", copy.duration);
+
+        // Audio files: probe, waveform, and trim both ways, keeping the format.
+        for ext in ["mp3", "wav", "flac", "m4a", "ogg", "opus"] {
+            let src = dir.join(format!("tone.{ext}"));
+            let ok = command(&exe)
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=10"])
+                .arg(&src)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{ext}");
+            let info = probe(&exe, &src).unwrap();
+            assert!(!info.has_video && info.has_audio, "{info:?}");
+            let wave = grab_waveform(&exe, &src, 640, 160).unwrap();
+            assert!(wave.chunks_exact(4).any(|p| p[3] > 0), "{ext}: empty waveform");
+            for exact in [false, true] {
+                let output = dir.join(format!("tone_{exact}.{ext}"));
+                let st = run(ExportSettings {
+                    input: src.clone(), output: output.clone(), start: 2.0, end: 6.0,
+                    short_side: None, portrait: false, video_kbps: None, force_reencode: exact, has_audio: true,
+                    audio_only: Some(AudioSource { codec: info.audio_codec.clone(), kbps: info.audio_kbps }),
+                });
+                assert!(matches!(st, ExportState::Done { .. }), "{ext}: {st:?}");
+                let out = probe(&exe, &output).unwrap();
+                assert_eq!(out.audio_codec, info.audio_codec);
+                assert!((out.duration - 4.0).abs() < 0.1, "{ext} exact={exact}: {}", out.duration);
+            }
+        }
+
+        // Cover art must not make an mp3 look like a video.
+        let art = dir.join("art.mp3");
+        let ok = command(&exe)
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(dir.join("tone.mp3"))
+            .args(["-f", "lavfi", "-i", "color=red:size=64x64", "-map", "0:a", "-map", "1:v", "-frames:v", "1",
+                   "-c:a", "copy", "-c:v", "mjpeg", "-disposition:v", "attached_pic"])
+            .arg(&art)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        assert!(!probe(&exe, &art).unwrap().has_video);
     }
 }

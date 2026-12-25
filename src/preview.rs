@@ -14,6 +14,8 @@ pub struct Request {
     pub time: f64,
     pub width: u32,
     pub height: u32,
+    /// Draw the file's waveform instead of the frame at `time`.
+    pub waveform: bool,
 }
 
 pub struct Frame {
@@ -36,7 +38,12 @@ impl FrameWorker {
                 while let Ok(newer) = req_rx.try_recv() {
                     req = newer;
                 }
-                if let Some(rgba) = ffmpeg::grab_frame(&req.exe, &req.file, req.time, req.width, req.height) {
+                let rgba = if req.waveform {
+                    ffmpeg::grab_waveform(&req.exe, &req.file, req.width, req.height)
+                } else {
+                    ffmpeg::grab_frame(&req.exe, &req.file, req.time, req.width, req.height)
+                };
+                if let Some(rgba) = rgba {
                     let image = egui::ColorImage::from_rgba_unmultiplied(
                         [req.width as usize, req.height as usize],
                         &rgba,
@@ -78,12 +85,14 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Shared {
-    frame: Option<(f64, egui::ColorImage)>,
+    /// Playback position, with the picture unless it's an audio file.
+    frame: Option<(f64, Option<egui::ColorImage>)>,
     finished: bool,
 }
 
 /// Plays `from..to` by streaming raw frames out of a single ffmpeg process,
-/// paced to real time. Video only. Dropping it stops playback.
+/// paced to real time. Audio files
+/// have no frames and just follow the sound. Dropping it stops playback.
 pub struct Player {
     stop: Arc<AtomicBool>,
     shared: Arc<Mutex<Shared>>,
@@ -97,6 +106,7 @@ pub struct PlayRequest {
     pub fps: f64,
     pub width: u32,
     pub height: u32,
+    pub has_video: bool,
     /// `Some` to also play the audio track at this volume.
     pub audio: Option<crate::audio::SharedVolume>,
 }
@@ -107,7 +117,17 @@ impl Player {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let go = Arc::new(AtomicBool::new(false));
         if let Some(volume) = req.audio.clone() {
-            crate::audio::spawn(crate::audio::AudioJob {
+            let progress: Box<dyn Fn(f64) + Send> = if req.has_video {
+                Box::new(|_| {})
+            } else {
+                go.store(true, Ordering::Relaxed); // no picture to wait for
+                let (shared, ctx, from, to) = (shared.clone(), ctx.clone(), req.from, req.to);
+                Box::new(move |t| {
+                    shared.lock().unwrap().frame = Some(((from + t).min(to), None));
+                    ctx.request_repaint();
+                })
+            };
+            let job = crate::audio::AudioJob {
                 exe: req.exe.clone(),
                 file: req.file.clone(),
                 from: req.from,
@@ -115,7 +135,19 @@ impl Player {
                 volume,
                 stop: stop.clone(),
                 go: go.clone(),
-            });
+                progress,
+            };
+            if req.has_video {
+                crate::audio::spawn(job);
+            } else {
+                let shared2 = shared.clone();
+                std::thread::spawn(move || {
+                    let _ = crate::audio::play(job);
+                    shared2.lock().unwrap().finished = true;
+                    ctx.request_repaint();
+                });
+                return Self { stop, shared };
+            }
         }
         let (stop2, shared2) = (stop.clone(), shared.clone());
         std::thread::spawn(move || {
@@ -126,8 +158,8 @@ impl Player {
         Self { stop, shared }
     }
 
-    /// Newest frame to show, with its timestamp.
-    pub fn take_frame(&self) -> Option<(f64, egui::ColorImage)> {
+    /// Newest position, with the frame to show there (none for audio files).
+    pub fn take_frame(&self) -> Option<(f64, Option<egui::ColorImage>)> {
         self.shared.lock().unwrap().frame.take()
     }
 
@@ -182,7 +214,7 @@ fn play(req: &PlayRequest, stop: &AtomicBool, shared: &Mutex<Shared>, ctx: &egui
             break;
         }
         let image = egui::ColorImage::from_rgba_unmultiplied([req.width as usize, req.height as usize], &buf);
-        shared.lock().unwrap().frame = Some((req.from + n as f64 / fps, image));
+        shared.lock().unwrap().frame = Some((req.from + n as f64 / fps, Some(image)));
         ctx.request_repaint();
         n += 1;
     }

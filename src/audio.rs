@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,29 +40,33 @@ pub struct AudioJob {
     pub stop: Arc<AtomicBool>,
     /// Hold audio until the first video frame is on screen, then start.
     pub go: Arc<AtomicBool>,
+    /// Called regularly while playing with the seconds heard so far.
+    pub progress: Box<dyn Fn(f64) + Send>,
 }
 
 /// Plays the job on its own thread. Silently does nothing if there's no output device.
 pub fn spawn(job: AudioJob) {
     std::thread::spawn(move || {
-        let _ = run(job);
+        let _ = play(job);
     });
 }
 
 type Buffer = Arc<Mutex<VecDeque<f32>>>;
 
-fn run(job: AudioJob) -> Option<()> {
+/// Plays the job on the current thread, returning when it ends or is stopped.
+pub fn play(job: AudioJob) -> Option<()> {
     let device = cpal::default_host().default_output_device()?;
     let supported = device.default_output_config().ok()?;
     let config = supported.config();
     let (rate, channels) = (config.sample_rate, config.channels);
 
     let buffer: Buffer = Arc::default();
+    let played = Arc::new(AtomicU64::new(0)); // samples
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => build::<f32>(&device, config, &buffer, &job.volume),
-        SampleFormat::I16 => build::<i16>(&device, config, &buffer, &job.volume),
-        SampleFormat::U16 => build::<u16>(&device, config, &buffer, &job.volume),
-        SampleFormat::I32 => build::<i32>(&device, config, &buffer, &job.volume),
+        SampleFormat::F32 => build::<f32>(&device, config, &buffer, &played, &job.volume),
+        SampleFormat::I16 => build::<i16>(&device, config, &buffer, &played, &job.volume),
+        SampleFormat::U16 => build::<u16>(&device, config, &buffer, &played, &job.volume),
+        SampleFormat::I32 => build::<i32>(&device, config, &buffer, &played, &job.volume),
         _ => None,
     }?;
 
@@ -106,7 +110,12 @@ fn run(job: AudioJob) -> Option<()> {
             stream.play().ok()?;
             playing = true;
         }
+        if playing {
+            (job.progress)(played.load(Ordering::Relaxed) as f64 / per_sec as f64);
+        }
         if eof && playing && buffer.lock().unwrap().is_empty() {
+            // Let the device play out what it already took, so the end isn't clipped.
+            std::thread::sleep(Duration::from_millis(100));
             break;
         }
     }
@@ -115,17 +124,24 @@ fn run(job: AudioJob) -> Option<()> {
     Some(())
 }
 
-fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, buffer: &Buffer, volume: &SharedVolume) -> Option<cpal::Stream>
+fn build<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    buffer: &Buffer,
+    played: &Arc<AtomicU64>,
+    volume: &SharedVolume,
+) -> Option<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let (buffer, volume) = (buffer.clone(), volume.clone());
+    let (buffer, played, volume) = (buffer.clone(), played.clone(), volume.clone());
     device
         .build_output_stream::<T, _, _>(
             config,
             move |data: &mut [T], _| {
                 let gain = volume.get();
                 let mut buf = buffer.lock().unwrap();
+                played.fetch_add(buf.len().min(data.len()) as u64, Ordering::Relaxed);
                 for out in data.iter_mut() {
                     let s = buf.pop_front().unwrap_or(0.0) * gain;
                     *out = T::from_sample(s);

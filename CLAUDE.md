@@ -15,6 +15,7 @@ Keep project notes and preferences in this file, not in Claude's per-user memory
 - After every change, run `cargo build --release` and confirm it succeeded. The user launches `target\release\lite_trimmer.exe` directly.
 - **Don't launch the app or drive it with computer-use to test it.** The user tries it themselves and reports back. `cargo test` is fine (it includes an end-to-end ffmpeg test).
 - Repo: github.com/AveryX01/LiteTrimmer, branch `master`, managed with GitHub Desktop. Commit or push only when asked.
+- **Releases:** bump `version` in `Cargo.toml`, and tag the GitHub release with the same number (`v1.1` or `v1.1.0`). The in-app update check compares the two and ignores tags that aren't version numbers.
 
 ## egui 0.38 gotchas (newer than most examples online)
 
