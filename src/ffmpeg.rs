@@ -1,7 +1,7 @@
 //! Everything that talks to ffmpeg: finding it, probing a file,
 //! grabbing preview frames / waveforms and running the actual export.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -250,6 +250,87 @@ pub fn grab_waveform(exe: &Path, file: &Path, w: u32, h: u32) -> Option<Vec<u8>>
 
 // ---------------------------------------------------------------- export
 
+/// How to write a GIF. The defaults only trim; anything else shrinks it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GifSettings {
+    /// Palette size, 2..=256.
+    pub colors: u32,
+    /// `None` = keep the source timing.
+    pub fps: Option<u32>,
+    /// Pixels keep their old color until it changes by more than this percentage.
+    pub similarity: u32,
+}
+
+impl Default for GifSettings {
+    fn default() -> Self {
+        Self { colors: 256, fps: None, similarity: 0 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Gif {
+    pub settings: GifSettings,
+    /// Output size.
+    pub width: u32,
+    pub height: u32,
+    pub source_fps: f64,
+}
+
+impl Gif {
+    fn out_fps(&self) -> f64 {
+        // GIF delays are whole hundredths of a second; 50 fps is the practical limit.
+        self.settings.fps.map_or(self.source_fps, f64::from).clamp(1.0, 50.0)
+    }
+
+    fn filter(&self) -> String {
+        let scale = format!("scale={}:{}", self.width, self.height);
+        // Raw frames carry no timing, so holding pixels needs a constant rate.
+        if self.settings.fps.is_some() || self.settings.similarity > 0 {
+            format!("fps={:.3},{scale}", self.out_fps())
+        } else {
+            scale
+        }
+    }
+}
+
+/// Update `held` to `new`, except where a pixel changed by no more than `threshold`.
+/// Comparing with what's shown (not the previous frame) means slow drifts still get through.
+fn hold_similar(held: &mut [u8], new: &[u8], threshold: u8) {
+    for (h, n) in held.chunks_exact_mut(4).zip(new.chunks_exact(4)) {
+        if h.iter().zip(n).any(|(a, b)| a.abs_diff(*b) > threshold) {
+            h.copy_from_slice(n);
+        }
+    }
+}
+
+/// Decode the GIF, hold similar pixels, and pipe the frames into the encoder.
+/// Ends when the clip does, or when the encoder goes away (cancelled / failed).
+fn feed_held_frames(exe: &Path, s: &ExportSettings, gif: &Gif, mut encoder: impl Write) -> Option<()> {
+    let mut decoder = command(exe)
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(s.gif_input())
+        .args(["-vf", &gif.filter(), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = decoder.stdout.take()?;
+    let threshold = (gif.settings.similarity.min(100) * 255 / 100) as u8;
+    let mut new = vec![0u8; (gif.width * gif.height * 4) as usize];
+    let mut held: Option<Vec<u8>> = None;
+    while out.read_exact(&mut new).is_ok() {
+        let frame = held.get_or_insert_with(|| new.clone());
+        hold_similar(frame, &new, threshold);
+        if encoder.write_all(frame).is_err() {
+            break;
+        }
+    }
+    let _ = decoder.kill();
+    let _ = decoder.wait();
+    Some(())
+}
+
 /// Sound fade lengths in seconds, at the start and end of the trim range.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Fade {
@@ -341,6 +422,8 @@ pub struct ExportSettings {
     pub fade: Fade,
     /// Set for audio files; the video settings above are then ignored.
     pub audio_only: Option<AudioSource>,
+    /// Set for GIFs, which stay GIFs; bitrate and audio settings are then ignored.
+    pub gif: Option<Gif>,
 }
 
 pub const AUDIO_KBPS: u32 = 128;
@@ -357,10 +440,54 @@ impl ExportSettings {
         if let Some(src) = &self.audio_only {
             return self.force_reencode || src.always_reencodes();
         }
-        self.force_reencode || self.short_side.is_some() || self.video_kbps.is_some()
+        self.gif.is_some() || self.force_reencode || self.short_side.is_some() || self.video_kbps.is_some()
+    }
+
+    fn scale_filter(&self) -> Option<String> {
+        self.short_side.map(|n| if self.portrait { format!("scale={n}:-2") } else { format!("scale=-2:{n}") })
+    }
+
+    /// Reads the trim range of the input.
+    fn gif_input(&self) -> Vec<String> {
+        let mut a: Vec<String> = vec!["-ss".into(), format!("{:.3}", self.start), "-t".into(), format!("{:.3}", self.end - self.start)];
+        a.extend(["-i".into(), self.input.to_string_lossy().into_owned()]);
+        a
+    }
+
+    /// GIFs are always rebuilt with a new palette: frames only store what changed
+    /// since the last one, so a stream copy from the middle comes out garbled.
+    fn gif_args(&self, gif: &Gif) -> Vec<String> {
+        let mut a: Vec<String> =
+            ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"].map(String::from).into();
+        // Read the file twice (palette, then picture) instead of using `split`,
+        // which would hold every frame in memory until the palette is done.
+        a.extend(self.gif_input());
+        let pre = gif.filter();
+        let picture = if gif.settings.similarity > 0 {
+            // Already filtered frames from `feed_held_frames`.
+            a.extend(["-f", "rawvideo", "-pix_fmt", "rgba", "-s"].map(String::from));
+            a.extend([format!("{}x{}", gif.width, gif.height), "-r".into(), format!("{:.3}", gif.out_fps()), "-i".into(), "-".into()]);
+            "null"
+        } else {
+            a.extend(self.gif_input());
+            &pre
+        };
+        // Dithering looks smoother but its noise compresses badly, so skip it when shrinking.
+        let dither = if gif.settings == GifSettings::default() { "sierra2_4a" } else { "none" };
+        a.extend(["-filter_complex".into(), format!(
+            "[0:v:0]{pre},palettegen=max_colors={}[p];[1:v:0]{picture}[v];[v][p]paletteuse=dither={dither}:diff_mode=rectangle",
+            gif.settings.colors,
+        )]);
+        // Keep the source's frame timing; ffmpeg would settle on 25 fps otherwise.
+        a.extend(["-fps_mode".into(), "passthrough".into()]);
+        a.push(self.output.to_string_lossy().into_owned());
+        a
     }
 
     pub fn args(&self) -> Vec<String> {
+        if let Some(gif) = &self.gif {
+            return self.gif_args(gif);
+        }
         let mut a: Vec<String> = Vec::new();
         let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
         push(&["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]);
@@ -396,10 +523,9 @@ impl ExportSettings {
             if self.has_audio {
                 push(&["-map", "0:a:0?"]);
             }
-            if let Some(n) = self.short_side {
-                let filter = if self.portrait { format!("scale={n}:-2") } else { format!("scale=-2:{n}") };
-                push(&["-vf", &filter]);
-            }
+            // H.264 needs even sizes, so an odd source loses its last row / column.
+            let filter = self.scale_filter().unwrap_or_else(|| "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0".into());
+            push(&["-vf", &filter]);
             push(&["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"]);
             match self.video_kbps {
                 Some(k) => push(&[
@@ -466,13 +592,19 @@ fn run_export(
     cancel: &AtomicBool,
     repaint: &dyn Fn(),
 ) -> Result<(), String> {
+    let held_gif = s.gif.as_ref().filter(|g| g.settings.similarity > 0);
     let mut child = command(exe)
         .args(s.args())
-        .stdin(Stdio::null())
+        .stdin(if held_gif.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Couldn't start ffmpeg: {e}"))?;
+
+    let feeder = held_gif.zip(child.stdin.take()).map(|(gif, stdin)| {
+        let (exe, s, gif) = (exe.to_path_buf(), s.clone(), gif.clone());
+        std::thread::spawn(move || feed_held_frames(&exe, &s, &gif, stdin))
+    });
 
     // Drain stderr on its own thread so ffmpeg never blocks on a full pipe.
     let mut stderr = child.stderr.take().unwrap();
@@ -501,6 +633,9 @@ fn run_export(
 
     let status = child.wait().map_err(|e| e.to_string())?;
     let err_text = err_reader.join().unwrap_or_default();
+    if let Some(f) = feeder {
+        let _ = f.join();
+    }
     if cancel.load(Ordering::Relaxed) || status.success() {
         Ok(())
     } else {
@@ -566,7 +701,7 @@ mod tests {
         let base = ExportSettings {
             input: src.clone(), output: dir.join("copy.mp4"), start: 2.0, end: 6.0,
             short_side: None, portrait: false, video_kbps: None, force_reencode: false, has_audio: true,
-            fade: Fade::default(), audio_only: None,
+            fade: Fade::default(), audio_only: None, gif: None,
         };
         assert!(matches!(run(base.clone()), ExportState::Done { .. }));
         let copy = probe(&exe, &dir.join("copy.mp4")).unwrap();
@@ -611,6 +746,7 @@ mod tests {
                     short_side: None, portrait: false, video_kbps: None, force_reencode: exact, has_audio: true,
                     fade: Fade::default(),
                     audio_only: Some(AudioSource { codec: info.audio_codec.clone(), kbps: info.audio_kbps }),
+                    gif: None,
                 });
                 assert!(matches!(st, ExportState::Done { .. }), "{ext}: {st:?}");
                 let out = probe(&exe, &output).unwrap();
@@ -643,6 +779,7 @@ mod tests {
                 input: dir.join(name), output: output.clone(), start: 2.0, end: 6.0,
                 short_side: None, portrait: false, video_kbps: None, force_reencode: false, has_audio: true, fade,
                 audio_only: (!info.has_video).then(|| AudioSource { codec: info.audio_codec.clone(), kbps: info.audio_kbps }),
+                gif: None,
             });
             assert!(matches!(st, ExportState::Done { .. }), "{name}: {st:?}");
             let level = peak(&output, 0.0, None);
@@ -674,5 +811,89 @@ mod tests {
             .success();
         assert!(ok);
         assert!(!probe(&exe, &art).unwrap().has_video);
+    }
+
+    /// Sizes for a GIF of your choice: `GIF=path cargo test --release gif_sizes -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gif_sizes() {
+        let (exe, src) = (detect().unwrap(), PathBuf::from(std::env::var("GIF").unwrap()));
+        let info = probe(&exe, &src).unwrap();
+        for similarity in [0, 2, 5, 10, 15, 25] {
+            let output = std::env::temp_dir().join(format!("litetrimmer_sim{similarity}.gif"));
+            let settings = GifSettings { similarity, ..Default::default() };
+            let s = ExportSettings {
+                input: src.clone(), output: output.clone(), start: 0.0, end: info.duration, short_side: None, portrait: false,
+                video_kbps: None, force_reencode: false, has_audio: false, fade: Fade::default(), audio_only: None,
+                gif: Some(Gif { settings, width: info.width, height: info.height, source_fps: info.fps }),
+            };
+            let t = std::time::Instant::now();
+            run_export(&exe, &s, &Mutex::default(), &AtomicBool::new(false), &|| {}).unwrap();
+            let out = probe(&exe, &output).unwrap();
+            eprintln!("{similarity}%: {:.2} of source, {:.2}s long, took {:.1?}", out.file_size as f64 / info.file_size as f64, out.duration, t.elapsed());
+        }
+    }
+
+    /// Odd-sized sources: GIFs stay GIFs and start on the right frame, videos still encode.
+    #[test]
+    fn gif_and_odd_sizes() {
+        let Some(exe) = detect() else { return };
+        let dir = std::env::temp_dir().join("litetrimmer_test_gif");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gif, mkv) = (dir.join("src.gif"), dir.join("odd.mkv"));
+        for (out, codec) in [(&mkv, "ffv1"), (&gif, "gif")] {
+            let ok = command(&exe)
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=321x271:rate=20:duration=4", "-c:v", codec])
+                .arg(out)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+        let info = probe(&exe, &gif).unwrap();
+        assert_eq!((info.width, info.height, info.video_codec.as_str()), (321, 271, "gif"));
+
+        let gif_out = |width, height, settings| Some(Gif { settings, width, height, source_fps: info.fps });
+        let export = |name: &str, input: &Path, short_side, gif| {
+            let s = ExportSettings {
+                input: input.into(), output: dir.join(name), start: 1.5, end: 3.5, short_side, portrait: false,
+                video_kbps: None, force_reencode: true, has_audio: false, fade: Fade::default(), audio_only: None, gif,
+            };
+            let state = Mutex::new(ExportState::Idle);
+            run_export(&exe, &s, &state, &AtomicBool::new(false), &|| {}).unwrap();
+            let out = probe(&exe, &dir.join(name)).unwrap();
+            assert!((out.duration - 2.0).abs() < 0.11, "{name}: {}", out.duration);
+            out
+        };
+        let trimmed = export("trim.gif", &gif, None, gif_out(321, 271, GifSettings::default()));
+        assert_eq!((trimmed.width, trimmed.height, trimmed.video_codec.as_str()), (321, 271, "gif"));
+        // First and last frames match the source at those times.
+        for (t_src, t_out) in [(1.5, 0.0), (3.4, 1.9)] {
+            let a = grab_frame(&exe, &gif, t_src, 320, 270).unwrap();
+            let b = grab_frame(&exe, &trimmed.path, t_out, 320, 270).unwrap();
+            let diff = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
+            assert!(diff < 4.0, "frame at {t_src}: average difference {diff}");
+        }
+        let small = export("small.gif", &gif, Some(240), gif_out(284, 240, GifSettings { colors: 32, fps: Some(10), similarity: 0 }));
+        assert_eq!((small.height, small.video_codec.as_str()), (240, "gif"));
+        assert!(small.file_size < trimmed.file_size, "{} vs {}", small.file_size, trimmed.file_size);
+
+        let held = export("held.gif", &gif, None, gif_out(321, 271, GifSettings { colors: 256, fps: None, similarity: 5 }));
+        assert_eq!((held.width, held.height), (321, 271));
+        assert!(held.file_size <= trimmed.file_size * 11 / 10, "{} vs {}", held.file_size, trimmed.file_size);
+        let a = grab_frame(&exe, &gif, 3.4, 320, 270).unwrap();
+        let b = grab_frame(&exe, &held.path, 1.9, 320, 270).unwrap();
+        let diff = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
+        assert!(diff < 5.0, "held frame: average difference {diff}");
+
+        // Small changes are held back until they add up.
+        let mut px = [100u8, 100, 100, 255];
+        hold_similar(&mut px, &[110, 100, 100, 255], 12);
+        assert_eq!(px, [100, 100, 100, 255]);
+        hold_similar(&mut px, &[113, 101, 100, 255], 12);
+        assert_eq!(px, [113, 101, 100, 255]);
+
+        let mp4 = export("odd.mp4", &mkv, None, None);
+        assert_eq!((mp4.width, mp4.height), (320, 270));
     }
 }

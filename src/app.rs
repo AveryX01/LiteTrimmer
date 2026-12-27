@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Strok
 
 use crate::audio::SharedVolume;
 use crate::config;
-use crate::ffmpeg::{self, AudioSource, ExportSettings, ExportState, Fade, VideoInfo};
+use crate::ffmpeg::{self, AudioSource, ExportSettings, ExportState, Fade, Gif, GifSettings, VideoInfo};
 use crate::preview::{self, FrameWorker, PlayRequest, Player, Request};
 use crate::update;
 
@@ -18,6 +18,9 @@ const AUDIO_EXTS: &[&str] = &["mp3", "wav", "flac", "m4a", "aac", "ogg", "opus",
 const WAVE_SIZE: (u32, u32) = (1600, 400);
 /// Short-side resolutions offered in the dropdown.
 const RESOLUTIONS: &[u32] = &[2160, 1440, 1080, 720, 540, 480, 360, 240];
+/// Palette sizes and frame rates offered for GIFs.
+const GIF_COLORS: &[u32] = &[256, 128, 64, 32, 16];
+const GIF_FPS: &[u32] = &[25, 20, 15, 10, 5];
 /// Shortest clip the handles allow.
 const MIN_LEN: f64 = 0.1;
 
@@ -133,6 +136,10 @@ impl Video {
         self.info.height > self.info.width
     }
 
+    fn is_gif(&self) -> bool {
+        self.info.video_codec == "gif"
+    }
+
     fn short_side(&self) -> u32 {
         self.info.width.min(self.info.height)
     }
@@ -157,6 +164,8 @@ pub struct App {
     rate_mode: RateMode,
     bitrate_text: String,
     size_text: String,
+    /// Only used on GIFs, when `compress` is on.
+    gif: GifSettings,
     accurate_cut: bool,
     remove_audio: bool,
     /// Off = save next to the source clip.
@@ -227,6 +236,7 @@ impl App {
             rate_mode: RateMode::Size,
             bitrate_text: "2500".into(),
             size_text: "10".into(),
+            gif: GifSettings { similarity: 5, ..Default::default() },
             accurate_cut: false,
             remove_audio: false,
             custom_out: config::load("custom_output").as_deref() == Some("1"),
@@ -287,6 +297,9 @@ impl App {
                 if info.has_video && self.short_side.is_some_and(|s| s >= short) {
                     self.short_side = None;
                 }
+                if self.gif.fps.is_some_and(|f| f as f64 >= info.fps) {
+                    self.gif.fps = None;
+                }
                 self.video = Some(Video::new(info));
                 self.message = None;
                 *self.export_state.lock().unwrap() = ExportState::Idle;
@@ -298,7 +311,7 @@ impl App {
     /// Video bitrate to encode at, from whichever field is active. `None` if
     /// compression is off or the input is unusable.
     fn video_kbps(&self, v: &Video) -> Option<u32> {
-        if !self.compress || !v.info.has_video {
+        if !self.compress || !v.info.has_video || v.is_gif() {
             return None;
         }
         let kbps = match self.rate_mode {
@@ -348,7 +361,9 @@ impl App {
             _ => src.parent().map(Path::to_path_buf).unwrap_or_default(),
         };
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-        let ext = if v.info.has_video && self.settings(v, PathBuf::new()).reencodes() {
+        let ext = if v.is_gif() {
+            "gif"
+        } else if v.info.has_video && self.settings(v, PathBuf::new()).reencodes() {
             "mp4"
         } else {
             src.extension().and_then(|e| e.to_str()).unwrap_or("mp4")
@@ -376,6 +391,11 @@ impl App {
             fade: v.fade,
             audio_only: (!v.info.has_video)
                 .then(|| AudioSource { codec: v.info.audio_codec.clone(), kbps: v.info.audio_kbps }),
+            gif: v.is_gif().then(|| {
+                let (width, height) = self.short_side.map_or((v.info.width, v.info.height), |n| v.scaled_dims(n));
+                let settings = if self.compress { self.gif } else { GifSettings::default() };
+                Gif { settings, width, height, source_fps: v.info.fps }
+            }),
         }
     }
 
@@ -405,7 +425,14 @@ impl App {
             }
             None => 1.0,
         };
-        (v.info.file_size as f64 * v.len() / v.info.duration * pixel_ratio, true)
+        // Typical savings, measured on a few GIFs.
+        let gif_ratio = s.gif.map_or(1.0, |g| {
+            let g = g.settings;
+            let colors = 1.0 - 0.17 * (8.0 - (g.colors as f64).log2());
+            let fps = g.fps.map_or(1.0, |f| (f as f64 / v.info.fps).min(1.0).powf(0.7));
+            colors * fps * (0.12 + 0.88 * (-0.22 * g.similarity as f64).exp())
+        });
+        (v.info.file_size as f64 * v.len() / v.info.duration * pixel_ratio * gif_ratio, true)
     }
 
     fn start_export(&mut self, v: &Video) {
@@ -665,6 +692,13 @@ impl App {
         });
 
         ui.checkbox(&mut self.compress, "Compress");
+        if v.is_gif() {
+            if self.compress {
+                self.gif_compression(ui, v);
+            }
+            ui.label(egui::RichText::new("Stays a GIF, exact cut").small().color(Color32::GRAY));
+            return;
+        }
         if self.compress {
             ui.horizontal(|ui| {
                 let mut mode = self.rate_mode;
@@ -705,6 +739,34 @@ impl App {
             "Stream copy: fast & lossless, cuts on keyframes"
         };
         ui.label(egui::RichText::new(mode).small().color(Color32::GRAY));
+    }
+
+    /// GIFs have no bitrate: they shrink by ignoring small changes, or with
+    /// fewer colors, frames or pixels.
+    fn gif_compression(&mut self, ui: &mut egui::Ui, v: &Video) {
+        ui.horizontal(|ui| {
+            ui.label("Similarity");
+            ui.add(egui::Slider::new(&mut self.gif.similarity, 0..=25).suffix("%"))
+                .on_hover_text("Ignores pixel changes smaller than this. Higher is smaller, but smears.");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Colors");
+            egui::ComboBox::from_id_salt("gif_colors").selected_text(self.gif.colors.to_string()).show_ui(ui, |ui| {
+                for &n in GIF_COLORS {
+                    ui.selectable_value(&mut self.gif.colors, n, n.to_string());
+                }
+            });
+        });
+        let label_for = |f: Option<u32>| f.map_or(format!("Original ({:.0} fps)", v.info.fps), |f| format!("{f} fps"));
+        ui.horizontal(|ui| {
+            ui.label("Frame rate");
+            egui::ComboBox::from_id_salt("gif_fps").selected_text(label_for(self.gif.fps)).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.gif.fps, None, label_for(None));
+                for &f in GIF_FPS.iter().filter(|&&f| (f as f64) < v.info.fps) {
+                    ui.selectable_value(&mut self.gif.fps, Some(f), label_for(Some(f)));
+                }
+            });
+        });
     }
 
     /// Output options for audio files: always the source's own format.
@@ -844,7 +906,7 @@ impl App {
         }
         ui.add_space(6.0);
 
-        let can_export = !busy && (!self.compress || !v.info.has_video || self.video_kbps(v).is_some());
+        let can_export = !busy && (!self.compress || !v.info.has_video || v.is_gif() || self.video_kbps(v).is_some());
         let export = ui.add_enabled(
             can_export,
             egui::Button::new(egui::RichText::new("Export").size(18.0).strong().color(Color32::BLACK))

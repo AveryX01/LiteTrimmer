@@ -16,6 +16,7 @@ Opening massive editing apps like DaVinci or Premiere every time a minor video t
 
 - **Open by drag and drop** or by clicking the window to browse.
 - **Audio files too:** mp3, wav, flac, m4a, ogg, opus and more get the same trimming, with a waveform instead of the picture. The output keeps the source format; cover art is dropped.
+- **GIFs stay GIFs:** trim them exactly, and shrink them with a similarity slider (ignores pixel changes too small to matter), fewer colors, a lower frame rate or a smaller size.
 - **Trim with handles or typed times:** drag the start/end handles on the timeline, or type a time (`83.5`, `1:23.5`, `01:01:23.500`) on the right.
 - **Fade the sound in or out:** hold **Alt** and drag from either end of the timeline, or type a length on the right. Works for audio files and for the sound of videos (the picture isn't faded).
 - **Preview:** scrub with the playhead, or press **Space** / **▶ Play** to play the trimmed range with sound.
@@ -79,7 +80,8 @@ LiteTrimmer is a thin front end: every bit of video work is done by an external 
 
 Non-obvious decisions worth knowing before changing things:
 
-- **Export without re-encoding is `-c copy`**, so the cut starts at the keyframe before Start. Anything that needs a re-encode (resolution, compression, frame-accurate cut) uses H.264 + AAC into MP4.
+- **Export without re-encoding is `-c copy`**, so the cut starts at the keyframe before Start. Anything that needs a re-encode (resolution, compression, frame-accurate cut) uses H.264 + AAC into MP4. H.264 needs even sizes, so odd-sized videos lose one row or column of pixels.
+- **GIFs are always rebuilt** with a new palette (`gif_args`). Their frames only store changes, so a stream copy from the middle comes out garbled. ffmpeg reads the file twice, because the usual `split` filter would keep every frame in memory. The similarity slider is the one place the app touches pixels itself (`hold_similar`), since ffmpeg has no filter for it: frames go decoder → app → encoder.
 - **Audio files** (`has_video == false`) are stream-copied too, unless **Exact cut** is ticked. WAV, FLAC and ALAC are always re-encoded with their own codec: it loses nothing, cuts exactly, and avoids copied FLAC keeping the original length in its header. OGG Vorbis is also always re-encoded (at its own bitrate), because a copy can start up to a second early. Their playhead follows the samples actually played.
 - **Fades always re-encode.** Export and playback build the same `afade` filter (`Fade::filter`), and `Fade::gain` repeats its curve for drawing, so change them together.
 - **Approximate size mode** turns MB into a video bitrate from the trim length, minus 128 kbps of audio and 3% headroom, so the size stays right when the range changes.
